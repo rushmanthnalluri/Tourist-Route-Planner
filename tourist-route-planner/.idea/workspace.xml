@@ -4,22 +4,90 @@
     <option name="autoReloadType" value="ALL" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="85eb27e0-a7cb-4580-82bb-4c0fca0faacc" name="Changes" comment="" />
+    <list default="true" id="85eb27e0-a7cb-4580-82bb-4c0fca0faacc" name="Changes" comment="">
+      <change beforePath="$PROJECT_DIR$/frontend/src/pages/HomePage.jsx" beforeDir="false" afterPath="$PROJECT_DIR$/frontend/src/pages/HomePage.jsx" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/frontend/test-results/.last-run.json" beforeDir="false" />
+    </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
     <option name="LAST_RESOLUTION" value="IGNORE" />
   </component>
   <component name="EmbeddingIndexingInfo">
-    <option name="cachedIndexableFilesCount" value="58" />
+    <option name="cachedIndexableFilesCount" value="155" />
     <option name="fileBasedEmbeddingIndicesEnabled" value="true" />
   </component>
   <component name="Git.Settings">
+    <option name="RECENT_BRANCH_BY_REPOSITORY">
+      <map>
+        <entry key="$PROJECT_DIR$" value="codex/fix-hidden-route-planner-bugs" />
+      </map>
+    </option>
     <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
+    <option name="ROOT_SYNC" value="DONT_SYNC" />
   </component>
   <component name="McpProjectServerCommands">
     <commands />
     <urls />
+  </component>
+  <component name="NextEditCompletionFeaturesState">
+    <decayedCancelled>
+      <entry key="MS100" value="1.183017441299032" />
+      <entry key="MS500" value="3.024958730246749" />
+      <entry key="S2" value="7.401234869459708" />
+      <entry key="S5" value="12.531771069420643" />
+      <entry key="S10" value="16.43743430706943" />
+      <entry key="S30" value="20.408439982584245" />
+      <entry key="S60" value="21.644735315668434" />
+      <entry key="M2" value="22.30671904738662" />
+      <entry key="M5" value="22.722046325155706" />
+      <entry key="M10" value="23.1579050692454" />
+      <entry key="M15" value="24.30488969184481" />
+      <entry key="M30" value="29.597285482634206" />
+      <entry key="H1" value="37.53360338180114" />
+      <entry key="H2" value="44.56250585515223" />
+      <entry key="H4" value="49.266498908515445" />
+      <entry key="D1" value="53.96386255901094" />
+      <entry key="W1" value="54.84987743866905" />
+    </decayedCancelled>
+    <decayedSelected>
+      <entry key="MS100" value="0.0" />
+      <entry key="MS500" value="0.0" />
+      <entry key="S2" value="0.0" />
+      <entry key="S5" value="6.248388732522547E-213" />
+      <entry key="S10" value="7.904675029703972E-107" />
+      <entry key="S30" value="4.2916866654558126E-36" />
+      <entry key="S60" value="2.071638642586058E-18" />
+      <entry key="M2" value="1.4393188120031153E-9" />
+      <entry key="M5" value="2.9057804711160113E-4" />
+      <entry key="M10" value="0.01704634996448217" />
+      <entry key="M15" value="0.06623500908606186" />
+      <entry key="M30" value="0.2573616309515888" />
+      <entry key="H1" value="0.5073082208594583" />
+      <entry key="H2" value="0.7122557271510407" />
+      <entry key="H4" value="0.8439524436548784" />
+      <entry key="D1" value="0.9721195171410264" />
+      <entry key="W1" value="0.9959686446668268" />
+    </decayedSelected>
+    <decayedShown>
+      <entry key="MS100" value="1.0429568592859433" />
+      <entry key="MS500" value="2.9454842314588934" />
+      <entry key="S2" value="7.355669786843282" />
+      <entry key="S5" value="12.501010522275644" />
+      <entry key="S10" value="16.416932484385967" />
+      <entry key="S30" value="20.39980220426129" />
+      <entry key="S60" value="21.640130224938677" />
+      <entry key="M2" value="22.30433942291166" />
+      <entry key="M5" value="22.721363875102785" />
+      <entry key="M10" value="23.174394678775414" />
+      <entry key="M15" value="24.370608291428987" />
+      <entry key="M30" value="29.854082191028258" />
+      <entry key="H1" value="38.04041565249214" />
+      <entry key="H2" value="45.274422928429985" />
+      <entry key="H4" value="50.11025233701827" />
+      <entry key="D1" value="54.93594403337427" />
+      <entry key="W1" value="55.84584051827502" />
+    </decayedShown>
   </component>
   <component name="ProblemsViewState">
     <option name="selectedTabId" value="CurrentFile" />
@@ -45,7 +113,7 @@
     &quot;com.intellij.ml.llm.matterhorn.ej.ui.settings.DefaultModelSelectionForGA.v1&quot;: &quot;true&quot;,
     &quot;git-widget-placeholder&quot;: &quot;main&quot;,
     &quot;junie.onboarding.icon.badge.shown&quot;: &quot;true&quot;,
-    &quot;last_opened_file_path&quot;: &quot;C:/CFAI_Project/Tourist_planner&quot;,
+    &quot;last_opened_file_path&quot;: &quot;C:/CFAI_Project/tourist-route-planner&quot;,
     &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
     &quot;node.js.detected.package.tslint&quot;: &quot;true&quot;,
     &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
@@ -75,6 +143,11 @@
       <workItem from="1780883696022" duration="58000" />
       <workItem from="1780883773401" duration="138000" />
       <workItem from="1780884029706" duration="2996000" />
+      <workItem from="1781675281446" duration="3366000" />
+      <workItem from="1781760211856" duration="4593000" />
+      <workItem from="1782377777922" duration="1115000" />
+      <workItem from="1782449897066" duration="3301000" />
+      <workItem from="1784969098842" duration="630000" />
     </task>
     <servers />
   </component>

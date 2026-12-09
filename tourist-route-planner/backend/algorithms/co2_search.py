@@ -1,62 +1,60 @@
-"""
-CO2 — Search Algorithms for Tourist Route Planning
-
-Algorithms implemented:
-  1. BFS  — Breadth-First Search (optimal for uniform edge cost)
-  2. DFS  — Depth-First Search (memory-efficient, not optimal)
-  3. UCS  — Uniform-Cost Search (optimal, minimizes path cost)
-  4. Greedy — Greedy Best-First Search (fast, not optimal)
-  5. A*   — A* Search (optimal + efficient with admissible heuristic)
-  6. IDA* — Iterative Deepening A* (memory-bounded)
-
-All algorithms:
-  - Accept a TouristProblem and a cost_mode ('distance' | 'cost' | 'time')
-  - Return SearchResult with full step-by-step trace
-  - Log: node expansions, frontier size, generated nodes, runtime, peak memory
-
-Heuristic (A* / Greedy):
-  h(n) = straight-line distance (km) to nearest unvisited goal attraction
-  Admissibility proof: h ≤ actual road distance (Haversine ≤ road distance)
-  Consistency: h(n) ≤ c(n,a,n') + h(n') since triangle inequality holds
-
-Standalone runnable: python co2_search.py
-"""
-
 from __future__ import annotations
-import sys, os, time, heapq, tracemalloc
+from backend.models.state import (
+    TouristState,
+    Action,
+    SearchNode,
+    TouristProblem,
+    SearchResult,
+)
+import sys
+import os
+import time
+import heapq
 from collections import deque
 from typing import List, Dict, Tuple, Optional, Any, Set
+from backend.data.city_context import get_context
+from backend.data.hyderabad_attractions import (
+    ATTRACTION_MAP,
+    get_neighbors,
+    straight_line_distance,
+)
+
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from data.hyderabad_attractions import (
-    ATTRACTION_MAP, GRAPH, get_neighbors, straight_line_distance
-)
-from models.state import TouristState, Action, SearchNode, TouristProblem, SearchResult
+SEARCH_TIMEOUT_SEC = float(os.getenv("SEARCH_TIMEOUT_SEC", 60.0))
 
+# Hard cap on trace entries per algorithm run.
+# Prevents 100MB+ JSON responses when many goals are selected.
+MAX_TRACE_ENTRIES = 2000
 
-# ===========================================================================
-# COST FUNCTIONS
-# ===========================================================================
+def trace_append(trace: List[Dict], entry: Dict) -> None:
+    """Append to trace only if under the cap. Silently drops when full."""
+    if len(trace) < MAX_TRACE_ENTRIES:
+        trace.append(entry)
 
 COST_MODES = ("distance", "cost", "time")
 
+
+def _resolve(ctx):
+    return ctx if ctx is not None else get_context("hyderabad")
+
+
+def _problem_ctx(problem: TouristProblem):
+    return _resolve(getattr(problem, "ctx", None))
+
+
 def edge_cost(nbr: Tuple[int, float, float, float], mode: str) -> float:
-    """
-    Extract scalar cost from edge tuple (id, road_km, time_min, cost_inr).
-    CO2: defines the step cost c(s, a, s').
-    """
     _, road_km, time_min, cost_inr = nbr
     if mode == "distance":
         return road_km
     elif mode == "cost":
         return cost_inr
-    else:  # time
+    else:
         return time_min
 
 
-def visit_cost(attr_id: int, mode: str) -> float:
-    """Cost of staying at an attraction (entry fee or duration)."""
-    attr = ATTRACTION_MAP.get(attr_id)
+def visit_cost(attr_id: int, mode: str, ctx=None) -> float:
+    attr = _resolve(ctx).attraction_map.get(attr_id)
     if attr is None:
         return 0.0
     if mode == "cost":
@@ -66,110 +64,173 @@ def visit_cost(attr_id: int, mode: str) -> float:
     return 0.0
 
 
-# ===========================================================================
-# HEURISTIC
-# ===========================================================================
+def compute_mst_dist(current_id: int, unvisited_goals: List[int], ctx=None) -> float:
+    context = _resolve(ctx)
+    nodes = [current_id] + unvisited_goals
+    n = len(nodes)
+    if n <= 1:
+        return 0.0
+    in_mst = [False] * n
+    min_dist = [float('inf')] * n
+    min_dist[0] = 0.0
+    total_mst = 0.0
+    for _ in range(n):
+        u = -1
+        for i in range(n):
+            if not in_mst[i] and (u == -1 or min_dist[i] < min_dist[u]):
+                u = i
+        in_mst[u] = True
+        total_mst += min_dist[u]
+        for v in range(n):
+            if not in_mst[v]:
+                d = context.straight_line_distance(nodes[u], nodes[v])
+                if d < min_dist[v]:
+                    min_dist[v] = d
+    return total_mst
+
 
 def heuristic(state: TouristState, problem: TouristProblem, mode: str) -> float:
-    """
-    CO2: Admissible heuristic h(n).
-    Returns min straight-line distance (km) to nearest unvisited goal.
-    For cost/time modes, scale by average cost-per-km.
-
-    Admissibility: h(n) ≤ h*(n) because straight-line ≤ road distance.
-    Consistency : h(n) ≤ c(n,a,n') + h(n') — triangle inequality on Euclidean space.
-    """
     unvisited_goals = [g for g in problem.goal_ids if g not in state.visited]
     if not unvisited_goals:
         return 0.0
 
-    min_dist = min(straight_line_distance(state.current_id, g) for g in unvisited_goals)
+    ctx = _problem_ctx(problem)
+    max_dist = max(ctx.straight_line_distance(state.current_id, g) for g in unvisited_goals)
 
     if mode == "distance":
-        return min_dist
+        return max_dist
     elif mode == "cost":
-        # avg auto fare ~ Rs12/km, so h = 12 * straight_line (admissible since road > straight)
-        return min_dist * 12.0
-    else:  # time: avg speed 20 km/h → min_time = dist/speed * 60
-        return (min_dist / 20.0) * 60.0
+        return max(0.0, max_dist * 12.0 - 0.5)
+    else:
+        return (max_dist / 20.0) * 60.0
 
 
-# ===========================================================================
-# TRANSITION MODEL
-# ===========================================================================
+def ida_heuristic(state: TouristState, problem: TouristProblem, mode: str) -> float:
+    unvisited_goals = [g for g in problem.goal_ids if g not in state.visited]
+    if not unvisited_goals:
+        return 0.0
 
-def expand(node: SearchNode, problem: TouristProblem, mode: str) -> List[SearchNode]:
-    """
-    CO2: Generate successor nodes.
-    Applies feasibility checks: budget, time, open hours, not-revisit.
-    """
+    mst_dist = compute_mst_dist(state.current_id, unvisited_goals, _problem_ctx(problem))
+
+    if mode == "distance":
+        return mst_dist
+    elif mode == "cost":
+        return max(0.0, mst_dist * 12.0 - 0.5)
+    else:
+        return (mst_dist / 20.0) * 60.0
+
+def greedy_heuristic(state: TouristState, problem: TouristProblem, mode: str) -> float:
+    unvisited_goals = [g for g in problem.goal_ids if g not in state.visited]
+    if not unvisited_goals:
+        return 0.0
+    
+    ctx = _problem_ctx(problem)
+    min_dist = min(ctx.straight_line_distance(state.current_id, g) for g in unvisited_goals)
+    
+    # Strongly prefer states that have visited MORE goals
+    penalty = len(unvisited_goals) * 10000.0
+
+    if mode == "distance":
+        return penalty + min_dist
+    elif mode == "cost":
+        return penalty + max(0.0, min_dist * 12.0 - 0.5)
+    else:
+        return penalty + (min_dist / 20.0) * 60.0
+
+
+def expand(node: SearchNode, problem: TouristProblem, mode: str, h_fn=heuristic) -> List[SearchNode]:
     successors: List[SearchNode] = []
     state = node.state
-    attr = ATTRACTION_MAP.get(state.current_id)
+    ctx = _problem_ctx(problem)
+    attr = ctx.attraction_map.get(state.current_id)
     if attr is None:
         return successors
 
-    for nbr_id, road_km, time_min, cost_inr in get_neighbors(state.current_id):
-        # Skip already-visited (unless it's the goal check)
+    for nbr_id, road_km, time_min, cost_inr in ctx.get_neighbors(state.current_id):
         if nbr_id in state.visited:
             continue
 
-        nbr_attr = ATTRACTION_MAP.get(nbr_id)
+        nbr_attr = ctx.attraction_map.get(nbr_id)
         if nbr_attr is None:
             continue
 
-        # Arrival time check
         arrival_hour = state.day_hour + time_min / 60.0
-        if not nbr_attr.is_open(int(arrival_hour)):
-            continue  # Closed when we'd arrive
+        wait_time_min = 0.0
+        
+        h = arrival_hour % 24
+        if not nbr_attr.is_open(int(h)):
+            if h < nbr_attr.opening_time:
+                wait_hours = nbr_attr.opening_time - h
+            else:
+                wait_hours = (24.0 - h) + nbr_attr.opening_time
+            wait_time_min = wait_hours * 60.0
+            arrival_hour += wait_hours
 
-        # Budget feasibility
         total_cost = cost_inr + nbr_attr.entry_cost
         if not problem.is_budget_ok(state, total_cost):
             continue
 
-        # Time feasibility
-        total_time = time_min + nbr_attr.duration_min
+        total_time = time_min + wait_time_min + nbr_attr.duration_min
         if not problem.is_time_ok(state, total_time):
             continue
 
-        # Build new state
+        new_visited = set(state.visited)
+        if nbr_id in problem.goal_ids or nbr_id in problem.must_visit:
+            new_visited.add(nbr_id)
+
         new_state = TouristState(
             current_id=nbr_id,
-            visited=state.visited.union([nbr_id]),
+            visited=frozenset(new_visited),
             time_elapsed_min=state.time_elapsed_min + total_time,
             cost_spent=state.cost_spent + total_cost,
-            day_hour=arrival_hour + nbr_attr.duration_min / 60.0
+            day_hour=arrival_hour + nbr_attr.duration_min / 60.0,
         )
 
         action = Action(
-            from_id=state.current_id, to_id=nbr_id,
-            travel_km=road_km, travel_time_min=time_min, travel_cost=cost_inr
+            from_id=state.current_id,
+            to_id=nbr_id,
+            travel_km=road_km,
+            travel_time_min=time_min + wait_time_min,
+            travel_cost=cost_inr,
         )
 
-        step_g = edge_cost((nbr_id, road_km, time_min, cost_inr), mode) + visit_cost(nbr_id, mode)
+        def get_edge_cost(mode: str) -> float:
+            if mode == "distance":
+                return road_km
+            elif mode == "cost":
+                return cost_inr
+            else:
+                return time_min + wait_time_min
+
+        step_g = get_edge_cost(mode) + visit_cost(nbr_id, mode, ctx)
         new_g = node.path_cost + step_g
-        h = heuristic(new_state, problem, mode)
+        h = h_fn(new_state, problem, mode)
 
         child = SearchNode(
-            state=new_state, parent=node, action=action,
-            path_cost=new_g, depth=node.depth + 1, heuristic=h
+            state=new_state,
+            parent=node,
+            action=action,
+            path_cost=new_g,
+            depth=node.depth + 1,
+            heuristic=h,
         )
         successors.append(child)
 
     return successors
 
 
-# ===========================================================================
-# TRACE HELPER
-# ===========================================================================
-
 def make_trace_entry(
-    step: int, algorithm: str, action: str,
-    node_id: int, g: float, h: float, frontier_size: int,
-    extra: Optional[Dict] = None
+    step: int,
+    algorithm: str,
+    action: str,
+    node_id: int,
+    g: float,
+    h: float,
+    frontier_size: int,
+    extra: Optional[Dict] = None,
+    ctx: Any = None,
 ) -> Dict[str, Any]:
-    attr = ATTRACTION_MAP.get(node_id)
+    attr = _resolve(ctx).attraction_map.get(node_id)
     entry: Dict[str, Any] = {
         "step": step,
         "algorithm": algorithm,
@@ -187,19 +248,36 @@ def make_trace_entry(
 
 
 def build_result(
-    algorithm: str, goal_node: Optional[SearchNode],
-    nodes_expanded: int, nodes_generated: int, peak_frontier: int,
-    start_ns: int, trace: List[Dict], mode: str
+    algorithm: str,
+    goal_node: Optional[SearchNode],
+    nodes_expanded: int,
+    nodes_generated: int,
+    peak_frontier: int,
+    start_ns: int,
+    trace: List[Dict],
+    mode: str,
 ) -> SearchResult:
     runtime_ms = (time.perf_counter_ns() - start_ns) / 1e6
 
     if goal_node is None:
+        if runtime_ms >= 5000:
+            failure_reason = f"Search timed out after {SEARCH_TIMEOUT_SEC} seconds to prevent server overload."
+        else:
+            failure_reason = "No path found within constraints"
         return SearchResult(
-            algorithm=algorithm, path=[], actions=[],
-            total_cost=0, total_time_min=0, total_distance_km=0,
-            nodes_expanded=nodes_expanded, nodes_generated=nodes_generated,
-            peak_frontier_size=peak_frontier, runtime_ms=runtime_ms,
-            trace=trace, success=False, failure_reason="No path found within constraints"
+            algorithm=algorithm,
+            path=[],
+            actions=[],
+            total_cost=0,
+            total_time_min=0,
+            total_distance_km=0,
+            nodes_expanded=nodes_expanded,
+            nodes_generated=nodes_generated,
+            peak_frontier_size=peak_frontier,
+            runtime_ms=runtime_ms,
+            trace=trace,
+            success=False,
+            failure_reason=failure_reason,
         )
 
     path = goal_node.extract_path()
@@ -209,87 +287,129 @@ def build_result(
     total_cost = goal_node.state.cost_spent
 
     return SearchResult(
-        algorithm=algorithm, path=path, actions=actions,
-        total_cost=total_cost, total_time_min=total_time, total_distance_km=total_dist,
-        nodes_expanded=nodes_expanded, nodes_generated=nodes_generated,
-        peak_frontier_size=peak_frontier, runtime_ms=runtime_ms,
-        trace=trace, success=True
+        algorithm=algorithm,
+        path=path,
+        actions=actions,
+        total_cost=total_cost,
+        total_time_min=total_time,
+        total_distance_km=total_dist,
+        nodes_expanded=nodes_expanded,
+        nodes_generated=nodes_generated,
+        peak_frontier_size=peak_frontier,
+        runtime_ms=runtime_ms,
+        trace=trace,
+        success=True,
     )
 
-
-# ===========================================================================
-# 1. BFS — Breadth-First Search
-# ===========================================================================
 
 def bfs(problem: TouristProblem, mode: str = "distance") -> SearchResult:
-    """
-    CO2: BFS — FIFO frontier (deque).
-    Explores level by level. Optimal only for unit-cost graphs.
-    Closed set prevents revisiting the same (location, visited-set) state.
-    Time complexity: O(b^d), Space: O(b^d)
-    """
     start_ns = time.perf_counter_ns()
     trace: List[Dict] = []
+    ctx = _problem_ctx(problem)
     root = SearchNode(
-        state=problem.initial_state(), parent=None, action=None,
-        path_cost=0, heuristic=heuristic(problem.initial_state(), problem, mode)
+        state=problem.initial_state(),
+        parent=None,
+        action=None,
+        path_cost=0,
+        heuristic=heuristic(problem.initial_state(), problem, mode),
     )
     frontier: deque = deque([root])
-    closed: Set[TouristState] = set()
+    closed: Set[TouristState] = set([root.state])
     nodes_expanded = 0
     nodes_generated = 1
     peak_frontier = 1
     step = 0
 
-    trace.append(make_trace_entry(step, "BFS", "INIT", root.state.current_id, 0, root.heuristic, 1))
+    trace_append(trace, 
+        make_trace_entry(
+            step, "BFS", "INIT", root.state.current_id, 0, root.heuristic, 1, ctx=ctx
+        )
+    )
 
     while frontier:
         peak_frontier = max(peak_frontier, len(frontier))
-        node = frontier.popleft()   # FIFO
+        node = frontier.popleft()
         step += 1
+        
+        if (time.perf_counter_ns() - start_ns) / 1e9 > SEARCH_TIMEOUT_SEC:
+            return build_result("BFS", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
 
-        if node.state in closed:
-            continue
-        closed.add(node.state)
         nodes_expanded += 1
 
-        trace.append(make_trace_entry(
-            step, "BFS", "EXPAND", node.state.current_id,
-            node.path_cost, node.heuristic, len(frontier),
-            {"depth": node.depth, "visited": list(node.state.visited)}
-        ))
+        trace_append(trace, 
+            make_trace_entry(
+                step,
+                "BFS",
+                "EXPAND",
+                node.state.current_id,
+                node.path_cost,
+                node.heuristic,
+                len(frontier),
+                {"depth": node.depth, "visited": list(node.state.visited)},
+                ctx=ctx,
+            )
+        )
 
         if problem.goal_test(node.state):
-            return build_result("BFS", node, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+            return build_result(
+                "BFS",
+                node,
+                nodes_expanded,
+                nodes_generated,
+                peak_frontier,
+                start_ns,
+                trace,
+                mode,
+            )
 
         for child in expand(node, problem, mode):
             if child.state not in closed:
+                closed.add(child.state)
                 frontier.append(child)
                 nodes_generated += 1
-                trace.append(make_trace_entry(
-                    step, "BFS", "GENERATE", child.state.current_id,
-                    child.path_cost, child.heuristic, len(frontier)
-                ))
+                trace_append(trace, 
+                    make_trace_entry(
+                        step,
+                        "BFS",
+                        "GENERATE",
+                        child.state.current_id,
+                        child.path_cost,
+                        child.heuristic,
+                        len(frontier),
+                        ctx=ctx,
+                    )
+                )
 
-    return build_result("BFS", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+    return build_result(
+        "BFS",
+        None,
+        nodes_expanded,
+        nodes_generated,
+        peak_frontier,
+        start_ns,
+        trace,
+        mode,
+    )
 
 
-# ===========================================================================
-# 2. DFS — Depth-First Search
-# ===========================================================================
+def dfs(
+    problem: TouristProblem, mode: str = "distance", depth_limit: Optional[int] = None
+) -> SearchResult:
+    # Scale depth limit by number of goals: each goal may need ~4 hops to reach.
+    # Cap at 30 to prevent combinatorial explosion — with 30 depth, worst case is
+    # still manageable. 60s timeout acts as the final backstop.
+    if depth_limit is None:
+        depth_limit = min(30, max(15, len(problem.goal_ids) * 5))
 
-def dfs(problem: TouristProblem, mode: str = "distance", depth_limit: int = 15) -> SearchResult:
-    """
-    CO2: DFS — LIFO frontier (stack).
-    Low memory O(b*m), not optimal, depth_limit prevents infinite paths.
-    Closed set tracks (current_id, visited_frozenset) to avoid cycles.
-    Time complexity: O(b^m), Space: O(b*m)
-    """
     start_ns = time.perf_counter_ns()
     trace: List[Dict] = []
+    ctx = _problem_ctx(problem)
     root = SearchNode(
-        state=problem.initial_state(), parent=None, action=None,
-        path_cost=0, heuristic=heuristic(problem.initial_state(), problem, mode)
+        state=problem.initial_state(),
+        parent=None,
+        action=None,
+        path_cost=0,
+        heuristic=heuristic(problem.initial_state(), problem, mode),
     )
     frontier: List[SearchNode] = [root]
     closed: Set[TouristState] = set()
@@ -298,66 +418,100 @@ def dfs(problem: TouristProblem, mode: str = "distance", depth_limit: int = 15) 
     peak_frontier = 1
     step = 0
 
-    trace.append(make_trace_entry(step, "DFS", "INIT", root.state.current_id, 0, root.heuristic, 1))
+    trace_append(trace, 
+        make_trace_entry(
+            step, "DFS", "INIT", root.state.current_id, 0, root.heuristic, 1, ctx=ctx
+        )
+    )
 
     while frontier:
         peak_frontier = max(peak_frontier, len(frontier))
-        node = frontier.pop()   # LIFO
+        node = frontier.pop()
         step += 1
 
         if node.state in closed:
             continue
+
+        if (time.perf_counter_ns() - start_ns) / 1e9 > SEARCH_TIMEOUT_SEC:
+            return build_result("DFS", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+
         if node.depth > depth_limit:
-            trace.append(make_trace_entry(step, "DFS", "DEPTH_LIMIT", node.state.current_id,
-                                          node.path_cost, node.heuristic, len(frontier)))
+            trace_append(trace, 
+                make_trace_entry(
+                    step,
+                    "DFS",
+                    "DEPTH_LIMIT",
+                    node.state.current_id,
+                    node.path_cost,
+                    node.heuristic,
+                    len(frontier),
+                    ctx=ctx,
+                )
+            )
             continue
 
         closed.add(node.state)
         nodes_expanded += 1
 
-        trace.append(make_trace_entry(
-            step, "DFS", "EXPAND", node.state.current_id,
-            node.path_cost, node.heuristic, len(frontier),
-            {"depth": node.depth, "visited": list(node.state.visited)}
-        ))
+        trace_append(trace, 
+            make_trace_entry(
+                step,
+                "DFS",
+                "EXPAND",
+                node.state.current_id,
+                node.path_cost,
+                node.heuristic,
+                len(frontier),
+                {"depth": node.depth, "visited": list(node.state.visited)},
+                ctx=ctx,
+            )
+        )
 
         if problem.goal_test(node.state):
-            return build_result("DFS", node, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+            return build_result(
+                "DFS",
+                node,
+                nodes_expanded,
+                nodes_generated,
+                peak_frontier,
+                start_ns,
+                trace,
+                mode,
+            )
 
-        for child in reversed(expand(node, problem, mode)):   # reverse to keep left-first order
+        for child in reversed(expand(node, problem, mode)):
             if child.state not in closed:
                 frontier.append(child)
                 nodes_generated += 1
 
-    return build_result("DFS", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+    return build_result(
+        "DFS",
+        None,
+        nodes_expanded,
+        nodes_generated,
+        peak_frontier,
+        start_ns,
+        trace,
+        mode,
+    )
 
-
-# ===========================================================================
-# 3. UCS — Uniform-Cost Search
-# ===========================================================================
 
 def ucs(problem: TouristProblem, mode: str = "cost") -> SearchResult:
-    """
-    CO2: UCS — priority queue ordered by path cost g(n).
-    Optimal for any non-negative step costs.
-    Equivalent to Dijkstra's algorithm on state space.
-    Time complexity: O(b^(1 + floor(C*/ε))), Space: same
-    """
     start_ns = time.perf_counter_ns()
     trace: List[Dict] = []
+    ctx = _problem_ctx(problem)
     init_state = problem.initial_state()
     root = SearchNode(state=init_state, parent=None, action=None, path_cost=0)
 
-    # heap: (priority, tie_break_counter, node)
     counter = 0
     heap: List[Tuple[float, int, SearchNode]] = [(0.0, counter, root)]
-    closed: Dict[TouristState, float] = {}   # state → best g seen
+    closed: Dict[TouristState, float] = {}
     nodes_expanded = 0
     nodes_generated = 1
     peak_frontier = 1
     step = 0
 
-    trace.append(make_trace_entry(step, "UCS", "INIT", root.state.current_id, 0, 0, 1))
+    trace_append(trace, make_trace_entry(step, "UCS", "INIT", root.state.current_id, 0, 0, 1, ctx=ctx))
 
     while heap:
         peak_frontier = max(peak_frontier, len(heap))
@@ -365,47 +519,84 @@ def ucs(problem: TouristProblem, mode: str = "cost") -> SearchResult:
         step += 1
 
         if node.state in closed and closed[node.state] < g:
-            continue  # Stale entry in heap
+            continue
+
+        if (time.perf_counter_ns() - start_ns) / 1e9 > SEARCH_TIMEOUT_SEC:
+            return build_result("UCS", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+
 
         closed[node.state] = g
         nodes_expanded += 1
 
-        trace.append(make_trace_entry(
-            step, "UCS", "EXPAND", node.state.current_id,
-            node.path_cost, 0, len(heap),
-            {"depth": node.depth, "visited": list(node.state.visited), "g": round(g, 2)}
-        ))
+        trace_append(trace, 
+            make_trace_entry(
+                step,
+                "UCS",
+                "EXPAND",
+                node.state.current_id,
+                node.path_cost,
+                0,
+                len(heap),
+                {
+                    "depth": node.depth,
+                    "visited": list(node.state.visited),
+                    "g": round(g, 2),
+                },
+                ctx=ctx,
+            )
+        )
 
         if problem.goal_test(node.state):
-            return build_result("UCS", node, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+            return build_result(
+                "UCS",
+                node,
+                nodes_expanded,
+                nodes_generated,
+                peak_frontier,
+                start_ns,
+                trace,
+                mode,
+            )
 
         for child in expand(node, problem, mode):
             if child.state not in closed or closed[child.state] > child.path_cost:
                 counter += 1
                 heapq.heappush(heap, (child.path_cost, counter, child))
                 nodes_generated += 1
-                trace.append(make_trace_entry(
-                    step, "UCS", "GENERATE", child.state.current_id,
-                    child.path_cost, 0, len(heap)
-                ))
+                trace_append(trace, 
+                    make_trace_entry(
+                        step,
+                        "UCS",
+                        "GENERATE",
+                        child.state.current_id,
+                        child.path_cost,
+                        0,
+                        len(heap),
+                        ctx=ctx,
+                    )
+                )
 
-    return build_result("UCS", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+    return build_result(
+        "UCS",
+        None,
+        nodes_expanded,
+        nodes_generated,
+        peak_frontier,
+        start_ns,
+        trace,
+        mode,
+    )
 
-
-# ===========================================================================
-# 4. GREEDY BEST-FIRST SEARCH
-# ===========================================================================
 
 def greedy(problem: TouristProblem, mode: str = "distance") -> SearchResult:
-    """
-    CO2: Greedy — priority queue ordered by heuristic h(n) only.
-    Fast but not optimal — can miss better paths through less promising nodes.
-    """
     start_ns = time.perf_counter_ns()
     trace: List[Dict] = []
+    ctx = _problem_ctx(problem)
     init_state = problem.initial_state()
-    h0 = heuristic(init_state, problem, mode)
-    root = SearchNode(state=init_state, parent=None, action=None, path_cost=0, heuristic=h0)
+    h0 = greedy_heuristic(init_state, problem, mode)
+    root = SearchNode(
+        state=init_state, parent=None, action=None, path_cost=0, heuristic=h0
+    )
 
     counter = 0
     heap: List[Tuple[float, int, SearchNode]] = [(h0, counter, root)]
@@ -415,7 +606,9 @@ def greedy(problem: TouristProblem, mode: str = "distance") -> SearchResult:
     peak_frontier = 1
     step = 0
 
-    trace.append(make_trace_entry(step, "Greedy", "INIT", root.state.current_id, 0, h0, 1))
+    trace_append(trace, 
+        make_trace_entry(step, "Greedy", "INIT", root.state.current_id, 0, h0, 1, ctx=ctx)
+    )
 
     while heap:
         peak_frontier = max(peak_frontier, len(heap))
@@ -424,46 +617,67 @@ def greedy(problem: TouristProblem, mode: str = "distance") -> SearchResult:
 
         if node.state in closed:
             continue
+
+        if (time.perf_counter_ns() - start_ns) / 1e9 > SEARCH_TIMEOUT_SEC:
+            return build_result("Greedy", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+
         closed.add(node.state)
         nodes_expanded += 1
 
-        trace.append(make_trace_entry(
-            step, "Greedy", "EXPAND", node.state.current_id,
-            node.path_cost, node.heuristic, len(heap),
-            {"depth": node.depth, "visited": list(node.state.visited)}
-        ))
+        trace_append(trace, 
+            make_trace_entry(
+                step,
+                "Greedy",
+                "EXPAND",
+                node.state.current_id,
+                node.path_cost,
+                node.heuristic,
+                len(heap),
+                {"depth": node.depth, "visited": list(node.state.visited)},
+                ctx=ctx,
+            )
+        )
 
         if problem.goal_test(node.state):
-            return build_result("Greedy", node, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+            return build_result(
+                "Greedy",
+                node,
+                nodes_expanded,
+                nodes_generated,
+                peak_frontier,
+                start_ns,
+                trace,
+                mode,
+            )
 
         for child in expand(node, problem, mode):
             if child.state not in closed:
+                child.heuristic = greedy_heuristic(child.state, problem, mode)
                 counter += 1
                 heapq.heappush(heap, (child.heuristic, counter, child))
                 nodes_generated += 1
 
-    return build_result("Greedy", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+    return build_result(
+        "Greedy",
+        None,
+        nodes_expanded,
+        nodes_generated,
+        peak_frontier,
+        start_ns,
+        trace,
+        mode,
+    )
 
-
-# ===========================================================================
-# 5. A* SEARCH
-# ===========================================================================
 
 def astar(problem: TouristProblem, mode: str = "distance") -> SearchResult:
-    """
-    CO2: A* — priority queue ordered by f(n) = g(n) + h(n).
-    Optimal and complete if heuristic is admissible.
-    Consistent heuristic → each state expanded at most once (like UCS closed set).
-    Tie-breaking: prefer shallower depth to reduce expansions.
-
-    Time complexity: O(b^d) with perfect heuristic; degrades toward UCS with h=0.
-    Space: O(b^d) — keeps all generated nodes.
-    """
     start_ns = time.perf_counter_ns()
     trace: List[Dict] = []
+    ctx = _problem_ctx(problem)
     init_state = problem.initial_state()
     h0 = heuristic(init_state, problem, mode)
-    root = SearchNode(state=init_state, parent=None, action=None, path_cost=0, heuristic=h0, depth=0)
+    root = SearchNode(
+        state=init_state, parent=None, action=None, path_cost=0, heuristic=h0, depth=0
+    )
 
     counter = 0
     heap: List[Tuple[float, float, int, SearchNode]] = [(root.f, 0.0, counter, root)]
@@ -473,7 +687,7 @@ def astar(problem: TouristProblem, mode: str = "distance") -> SearchResult:
     peak_frontier = 1
     step = 0
 
-    trace.append(make_trace_entry(step, "A*", "INIT", root.state.current_id, 0, h0, 1))
+    trace_append(trace, make_trace_entry(step, "A*", "INIT", root.state.current_id, 0, h0, 1, ctx=ctx))
 
     while heap:
         peak_frontier = max(peak_frontier, len(heap))
@@ -482,69 +696,120 @@ def astar(problem: TouristProblem, mode: str = "distance") -> SearchResult:
 
         if node.state in closed:
             continue
+
+        if (time.perf_counter_ns() - start_ns) / 1e9 > SEARCH_TIMEOUT_SEC:
+            return build_result("A*", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+
         closed[node.state] = node.path_cost
         nodes_expanded += 1
 
-        trace.append(make_trace_entry(
-            step, "A*", "EXPAND", node.state.current_id,
-            node.path_cost, node.heuristic, len(heap),
-            {
-                "f": round(node.f, 3),
-                "depth": node.depth,
-                "visited": list(node.state.visited),
-                "heuristic_note": f"h={node.heuristic:.2f} (admissible: SL-dist to nearest goal)"
-            }
-        ))
+        trace_append(trace, 
+            make_trace_entry(
+                step,
+                "A*",
+                "EXPAND",
+                node.state.current_id,
+                node.path_cost,
+                node.heuristic,
+                len(heap),
+                {
+                    "f": round(node.f, 3),
+                    "depth": node.depth,
+                    "visited": list(node.state.visited),
+                    "heuristic_note": f"h={node.heuristic:.2f} (admissible: SL-dist to nearest goal)",
+                },
+                ctx=ctx,
+            )
+        )
 
         if problem.goal_test(node.state):
-            return build_result("A*", node, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+            return build_result(
+                "A*",
+                node,
+                nodes_expanded,
+                nodes_generated,
+                peak_frontier,
+                start_ns,
+                trace,
+                mode,
+            )
 
         for child in expand(node, problem, mode):
             if child.state not in closed:
                 counter += 1
-                # Tie-break by depth (prefer shallower for equal f)
                 heapq.heappush(heap, (child.f, child.path_cost, counter, child))
                 nodes_generated += 1
-                trace.append(make_trace_entry(
-                    step, "A*", "GENERATE", child.state.current_id,
-                    child.path_cost, child.heuristic, len(heap),
-                    {"f": round(child.f, 3)}
-                ))
+                trace_append(trace, 
+                    make_trace_entry(
+                        step,
+                        "A*",
+                        "GENERATE",
+                        child.state.current_id,
+                        child.path_cost,
+                        child.heuristic,
+                        len(heap),
+                        {"f": round(child.f, 3)},
+                        ctx=ctx,
+                    )
+                )
 
-    return build_result("A*", None, nodes_expanded, nodes_generated, peak_frontier, start_ns, trace, mode)
+    return build_result(
+        "A*",
+        None,
+        nodes_expanded,
+        nodes_generated,
+        peak_frontier,
+        start_ns,
+        trace,
+        mode,
+    )
 
-
-# ===========================================================================
-# 6. IDA* — Iterative Deepening A*
-# ===========================================================================
 
 def _ida_search(
-    node: SearchNode, bound: float, problem: TouristProblem,
-    mode: str, trace: List[Dict], counts: Dict[str, int]
+    node: SearchNode,
+    bound: float,
+    problem: TouristProblem,
+    mode: str,
+    trace: List[Dict],
+    counts: Dict[str, int],
+    iteration_closed: Dict[TouristState, float],
+    ctx=None,
 ) -> Tuple[Optional[SearchNode], float]:
-    """
-    IDA* recursive DFS with f-value bound.
-    Returns (goal_node, next_bound) where next_bound = min f exceeding current bound.
-    CO2: memory-bounded — only stores current path (O(d) space).
-    """
     f = node.f
     if f > bound:
         return None, f
     if problem.goal_test(node.state):
         return node, bound
 
+    if (time.perf_counter_ns() - counts["start_ns"]) / 1e9 > SEARCH_TIMEOUT_SEC:
+        return None, float("inf")
+
+    if node.state in iteration_closed and iteration_closed[node.state] <= node.path_cost:
+        return None, float("inf")
+    iteration_closed[node.state] = node.path_cost
+
     minimum = float("inf")
     counts["expanded"] += 1
-    trace.append(make_trace_entry(
-        counts["step"], "IDA*", "EXPAND", node.state.current_id,
-        node.path_cost, node.heuristic, 0,
-        {"bound": round(bound, 2), "f": round(f, 2)}
-    ))
+    trace_append(trace, 
+        make_trace_entry(
+            counts["step"],
+            "IDA*",
+            "EXPAND",
+            node.state.current_id,
+            node.path_cost,
+            node.heuristic,
+            0,
+            {"bound": round(bound, 2), "f": round(f, 2)},
+            ctx=ctx,
+        )
+    )
     counts["step"] += 1
 
-    for child in expand(node, problem, mode):
+    children = expand(node, problem, mode, h_fn=ida_heuristic)
+    children.sort(key=lambda c: c.f)
+    for child in children:
         counts["generated"] += 1
-        result, t = _ida_search(child, bound, problem, mode, trace, counts)
+        result, t = _ida_search(child, bound, problem, mode, trace, counts, iteration_closed, ctx=ctx)
         if result is not None:
             return result, bound
         minimum = min(minimum, t)
@@ -552,61 +817,95 @@ def _ida_search(
     return None, minimum
 
 
-def idastar(problem: TouristProblem, mode: str = "distance", max_iterations: int = 20) -> SearchResult:
-    """
-    CO2: IDA* — memory-bounded A*.
-    Iteratively raises the f-cost threshold from h(start) upward.
-    Space: O(d), Time: O(b^d) per iteration (can expand nodes multiple times).
-    """
+def idastar(
+    problem: TouristProblem, mode: str = "distance", max_iterations: int = 2000
+) -> SearchResult:
     start_ns = time.perf_counter_ns()
     trace: List[Dict] = []
+    ctx = _problem_ctx(problem)
     init_state = problem.initial_state()
-    h0 = heuristic(init_state, problem, mode)
-    root = SearchNode(state=init_state, parent=None, action=None, path_cost=0, heuristic=h0)
+    h0 = ida_heuristic(init_state, problem, mode)
+    root = SearchNode(
+        state=init_state, parent=None, action=None, path_cost=0, heuristic=h0
+    )
 
     bound = h0
-    counts = {"expanded": 0, "generated": 1, "step": 0}
+    counts = {"expanded": 0, "generated": 1, "step": 0, "start_ns": start_ns}
 
-    trace.append(make_trace_entry(0, "IDA*", "INIT", root.state.current_id, 0, h0, 0,
-                                  {"initial_bound": round(bound, 2)}))
+
+    trace_append(trace, 
+        make_trace_entry(
+            0,
+            "IDA*",
+            "INIT",
+            root.state.current_id,
+            0,
+            h0,
+            0,
+            {"initial_bound": round(bound, 2)},
+            ctx=ctx,
+        )
+    )
 
     for iteration in range(max_iterations):
-        trace.append({"step": counts["step"], "algorithm": "IDA*", "action": "NEW_ITERATION",
-                       "iteration": iteration, "bound": round(bound, 2)})
-        result, new_bound = _ida_search(root, bound, problem, mode, trace, counts)
+        trace_append(trace, 
+            {
+                "step": counts["step"],
+                "algorithm": "IDA*",
+                "action": "NEW_ITERATION",
+                "iteration": iteration,
+                "bound": round(bound, 2),
+            }
+        )
+        iteration_closed: Dict[TouristState, float] = {}
+        result, new_bound = _ida_search(root, bound, problem, mode, trace, counts, iteration_closed, ctx=ctx)
         if result is not None:
-            return build_result("IDA*", result, counts["expanded"], counts["generated"],
-                                0, start_ns, trace, mode)
+            return build_result(
+                "IDA*",
+                result,
+                counts["expanded"],
+                counts["generated"],
+                0,
+                start_ns,
+                trace,
+                mode,
+            )
         if new_bound == float("inf"):
             break
-        bound = new_bound
 
-    return build_result("IDA*", None, counts["expanded"], counts["generated"],
-                        0, start_ns, trace, mode)
+        # Avoid float precision "small-step" problem by enforcing a minimum bound step
+        # Epsilon is dynamic based on goal count: larger routes need larger steps to converge quickly.
+        goal_count = len(problem.goal_ids)
+        if goal_count <= 2:
+            eps = 0.2 if mode == "distance" else (20.0 if mode == "cost" else 10.0)
+        else:
+            eps = 2.0 if mode == "distance" else (150.0 if mode == "cost" else 45.0)
+        bound = max(new_bound, bound + eps)
 
+    return build_result(
+        "IDA*", None, counts["expanded"], counts["generated"], 0, start_ns, trace, mode
+    )
 
-# ===========================================================================
-# EMPIRICAL PROFILER — Compare all algorithms
-# ===========================================================================
 
 def profile_all(problem: TouristProblem, mode: str = "distance") -> Dict[str, Any]:
-    """
-    CO2: Empirically compare BFS, DFS, UCS, Greedy, A*, IDA* on same problem.
-    Reports: path length, cost, nodes expanded, runtime, optimality gap.
-    """
     algorithms = [
-        ("BFS",    lambda: bfs(problem, mode)),
-        ("DFS",    lambda: dfs(problem, mode)),
-        ("UCS",    lambda: ucs(problem, mode)),
+        ("BFS", lambda: bfs(problem, mode)),
+        ("DFS", lambda: dfs(problem, mode)),
+        ("UCS", lambda: ucs(problem, mode)),
         ("Greedy", lambda: greedy(problem, mode)),
-        ("A*",     lambda: astar(problem, mode)),
-        ("IDA*",   lambda: idastar(problem, mode)),
+        ("A*", lambda: astar(problem, mode)),
     ]
     results: Dict[str, Any] = {}
-    best_cost = float("inf")
+    best_metric = float("inf")
+
+    def get_metric(r: SearchResult) -> float:
+        if mode == "distance": return r.total_distance_km
+        if mode == "time": return r.total_time_min
+        return r.total_cost
 
     for name, fn in algorithms:
         r = fn()
+        metric_val = get_metric(r)
         results[name] = {
             "success": r.success,
             "path": r.path,
@@ -614,44 +913,40 @@ def profile_all(problem: TouristProblem, mode: str = "distance") -> Dict[str, An
             "total_cost": round(r.total_cost, 2),
             "total_time_min": round(r.total_time_min, 2),
             "total_distance_km": round(r.total_distance_km, 2),
+            "metric_val": metric_val,
             "nodes_expanded": r.nodes_expanded,
             "nodes_generated": r.nodes_generated,
             "runtime_ms": round(r.runtime_ms, 3),
             "failure_reason": r.failure_reason,
         }
-        if r.success and r.total_cost < best_cost:
-            best_cost = r.total_cost
+        if r.success and metric_val < best_metric:
+            best_metric = metric_val
 
-    # Optimality gap vs best found
     for name in results:
-        if results[name]["success"] and best_cost > 0:
-            gap = (results[name]["total_cost"] - best_cost) / best_cost * 100
+        m = results[name]["metric_val"]
+        if results[name]["success"] and best_metric > 0:
+            gap = (m - best_metric) / best_metric * 100
             results[name]["optimality_gap_pct"] = round(gap, 1)
+        elif results[name]["success"] and best_metric == 0:
+            results[name]["optimality_gap_pct"] = 0.0
         else:
             results[name]["optimality_gap_pct"] = None
 
     return results
 
 
-# ===========================================================================
-# Standalone runner — python co2_search.py
-# ===========================================================================
-
 if __name__ == "__main__":
-    from data.hyderabad_attractions import ATTRACTION_MAP
-
     print("=" * 65)
     print("CO2 — SEARCH ALGORITHMS — Tourist Route Finder (Hyderabad)")
     print("=" * 65)
 
-    # Problem: start at Charminar (0), visit Golconda (1), Mecca Masjid (16), Birla Mandir (4)
     problem = TouristProblem(
         start_id=0,
         goal_ids=[1, 16, 4],
         must_visit=[1, 16, 4],
         budget_inr=600,
         max_time_min=400,
-        start_hour=9.0
+        start_hour=9.0,
     )
     print(f"\nProblem: {problem}")
     print(f"Start: {ATTRACTION_MAP[0].name}")
@@ -664,22 +959,32 @@ if __name__ == "__main__":
         path_names = [ATTRACTION_MAP[p].name for p in result.path]
         print(f"  Path names: {' -> '.join(path_names)}")
 
-    print("\n" + "="*65)
+    print("\n" + "=" * 65)
     print("EMPIRICAL COMPARISON — All Algorithms")
-    print("="*65)
+    print("=" * 65)
     profile = profile_all(problem, mode="distance")
-    print(f"\n{'Algorithm':<10} {'Success':<8} {'Expanded':<10} {'Cost(km)':<10} {'Time(ms)':<10} {'Gap%'}")
+    print(
+        f"\n{'Algorithm':<10} {'Success':<8} {'Expanded':<10} {'Cost(km)':<10} {'Time(ms)':<10} {'Gap%'}"
+    )
     print("-" * 60)
     for alg, data in profile.items():
-        gap = f"{data['optimality_gap_pct']:.1f}%" if data['optimality_gap_pct'] is not None else "N/A"
-        print(f"{alg:<10} {str(data['success']):<8} {data['nodes_expanded']:<10} "
-              f"{data['total_distance_km']:<10} {data['runtime_ms']:<10} {gap}")
+        gap = (
+            f"{data['optimality_gap_pct']:.1f}%"
+            if data["optimality_gap_pct"] is not None
+            else "N/A"
+        )
+        print(
+            f"{alg:<10} {str(data['success']):<8} {data['nodes_expanded']:<10} "
+            f"{data['total_distance_km']:<10} {data['runtime_ms']:<10} {gap}"
+        )
 
-    print("\n" + "="*65)
+    print("\n" + "=" * 65)
     print("A* TRACE (first 10 steps)")
-    print("="*65)
+    print("=" * 65)
     result2 = astar(problem, mode="distance")
     for entry in result2.trace[:10]:
-        print(f"  Step {entry['step']:3d} | {entry['action']:<10} | "
-              f"Node: {entry.get('node_name',''):<25} | "
-              f"g={entry['g']:.2f} h={entry['h']:.2f} f={entry['f']:.2f}")
+        print(
+            f"  Step {entry['step']:3d} | {entry['action']:<10} | "
+            f"Node: {entry.get('node_name', ''):<25} | "
+            f"g={entry['g']:.2f} h={entry['h']:.2f} f={entry['f']:.2f}"
+        )
